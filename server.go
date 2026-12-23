@@ -28,6 +28,14 @@ const (
 	nextProtoH2     = "h2"
 )
 
+// Timeouts applied by NewServer to the Config fields left at zero.
+const (
+	defaultReadTimeout       = time.Minute
+	defaultReadHeaderTimeout = 15 * time.Second
+	defaultWriteTimeout      = time.Minute
+	defaultIdleTimeout       = time.Minute
+)
+
 // SetUpHandlers is a function type that defines how to configure HTTP routes and middleware
 // for the server. It receives a chi.Mux router instance to set up the routing configuration.
 type SetUpHandlers func(r *chi.Mux)
@@ -35,6 +43,11 @@ type SetUpHandlers func(r *chi.Mux)
 // Config represents the HTTP server configuration settings.
 // It supports both production and development environments with SSL configuration.
 // All fields can be configured through environment variables.
+//
+// NewServer replaces zero timeouts with defaults: 1 minute for ReadTimeout and WriteTimeout,
+// 15 seconds for ReadHeaderTimeout (or ReadTimeout if that is shorter), and ReadTimeout for
+// IdleTimeout (1 minute if ReadTimeout is disabled). A negative value disables a timeout,
+// which long-lived responses such as server-sent events need for WriteTimeout.
 type Config struct {
 	LocalhostDomain   string        `env:"LOCALHOST_DOMAIN" validate:"required_if=ProductionMode false"`
 	SSL               SSL           `validate:"required_if=ProductionMode true"`
@@ -43,6 +56,7 @@ type Config struct {
 	WriteTimeout      time.Duration `env:"WRITE_TIMEOUT" default:"1m"`
 	Port              uint16        `env:"PORT" validate:"min=80,max=65535"`
 	ProductionMode    bool          `env:"PROD"`
+	IdleTimeout       time.Duration `env:"IDLE_TIMEOUT"`
 }
 
 // SSL contains the configuration for SSL/TLS certificates.
@@ -84,13 +98,36 @@ func WithTLS12() ServerOption {
 func NewServer(ctx context.Context, config Config, opts ...ServerOption) *Server {
 	s := &Server{
 		ctx:           ctx,
-		config:        config,
+		config:        config.withDefaultTimeouts(),
 		minTLSVersion: tls.VersionTLS13,
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s
+}
+
+func (c Config) withDefaultTimeouts() Config {
+	if c.ReadTimeout == 0 {
+		c.ReadTimeout = defaultReadTimeout
+	}
+	if c.ReadHeaderTimeout == 0 {
+		c.ReadHeaderTimeout = defaultReadHeaderTimeout
+		if c.ReadTimeout > 0 {
+			c.ReadHeaderTimeout = min(c.ReadHeaderTimeout, c.ReadTimeout)
+		}
+	}
+	if c.WriteTimeout == 0 {
+		c.WriteTimeout = defaultWriteTimeout
+	}
+	if c.IdleTimeout == 0 {
+		c.IdleTimeout = defaultIdleTimeout
+		if c.ReadTimeout > 0 {
+			c.IdleTimeout = c.ReadTimeout
+		}
+	}
+
+	return c
 }
 
 type Server struct {
@@ -136,6 +173,7 @@ func (s *Server) Launch(setupHandlers SetUpHandlers) error {
 			ReadTimeout:       s.config.ReadTimeout,
 			ReadHeaderTimeout: s.config.ReadHeaderTimeout,
 			WriteTimeout:      s.config.WriteTimeout,
+			IdleTimeout:       s.config.IdleTimeout,
 		}
 		go func() {
 			if err := s.httpRedirectServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -154,6 +192,7 @@ func (s *Server) Launch(setupHandlers SetUpHandlers) error {
 				ReadTimeout:       s.config.ReadTimeout,
 				ReadHeaderTimeout: s.config.ReadHeaderTimeout,
 				WriteTimeout:      s.config.WriteTimeout,
+				IdleTimeout:       s.config.IdleTimeout,
 			}
 
 			go func() {
@@ -386,6 +425,7 @@ func (s *Server) newHTTP1And2Server(router *chi.Mux) {
 		ReadTimeout:       s.config.ReadTimeout,
 		ReadHeaderTimeout: s.config.ReadHeaderTimeout,
 		WriteTimeout:      s.config.WriteTimeout,
+		IdleTimeout:       s.config.IdleTimeout,
 		ErrorLog:          log.New(newFilteringWriter(), "", 0),
 	}
 }

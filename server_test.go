@@ -53,6 +53,52 @@ func TestServer_newHTTP1And2Server(t *testing.T) {
 	})
 }
 
+func TestNewServer_timeouts(t *testing.T) {
+	tests := []struct {
+		name   string
+		config Config
+		// Read, read header, write and idle timeouts.
+		want [4]time.Duration
+	}{
+		{
+			name:   "defaults",
+			config: Config{Port: 8080},
+			want:   [4]time.Duration{time.Minute, 15 * time.Second, time.Minute, time.Minute},
+		},
+		{
+			name: "explicit values",
+			config: Config{
+				ReadTimeout: 1 * time.Second, ReadHeaderTimeout: 2 * time.Second,
+				WriteTimeout: 3 * time.Second, IdleTimeout: 4 * time.Second,
+			},
+			want: [4]time.Duration{1 * time.Second, 2 * time.Second, 3 * time.Second, 4 * time.Second},
+		},
+		{
+			name:   "short read timeout bounds the header and idle defaults",
+			config: Config{ReadTimeout: 5 * time.Second},
+			want:   [4]time.Duration{5 * time.Second, 5 * time.Second, time.Minute, 5 * time.Second},
+		},
+		{
+			name:   "negative values disable timeouts",
+			config: Config{ReadTimeout: -1, WriteTimeout: -1},
+			want:   [4]time.Duration{-1, 15 * time.Second, -1, time.Minute},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := NewServer(context.Background(), tt.config)
+			server.newHTTP1And2Server(chi.NewRouter())
+			srv := server.http1And2Server
+
+			got := [4]time.Duration{srv.ReadTimeout, srv.ReadHeaderTimeout, srv.WriteTimeout, srv.IdleTimeout}
+			if got != tt.want {
+				t.Errorf("timeouts = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestServer_getDomainsPlusWWWDomains(t *testing.T) {
 	tests := []struct {
 		name           string
