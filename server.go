@@ -70,12 +70,20 @@ type SSL struct {
 // It follows the functional options pattern for flexible server configuration.
 type ServerOption func(*Server)
 
-// WithMetricsServer enables Prometheus metrics server on the specified port.
+// WithMetricsServer enables Prometheus metrics server on the specified port of all interfaces,
+// in both production and development modes.
 // This allows monitoring of server metrics through the /metrics endpoint.
+// Use WithMetricsServerAddr to keep the metrics off public interfaces.
 func WithMetricsServer(port uint16) ServerOption {
+	return WithMetricsServerAddr(net.JoinHostPort("", faststrconv.Uint162String(port)))
+}
+
+// WithMetricsServerAddr is WithMetricsServer with a "host:port" address to listen on,
+// for example "127.0.0.1:9090".
+func WithMetricsServerAddr(addr string) ServerOption {
 	return func(s *Server) {
 		s.metricsEnabled = true
-		s.metricsPort = port
+		s.metricsAddr = addr
 	}
 }
 
@@ -137,7 +145,7 @@ type Server struct {
 	httpRedirectServer *http.Server
 	metricsServer      *http.Server
 	config             Config
-	metricsPort        uint16
+	metricsAddr        string
 	metricsEnabled     bool
 	http3Enabled       bool
 	minTLSVersion      uint16 // minTLSVersion specifies the minimum supported TLS version for secure connections in the http/1.1 and http2 server.
@@ -155,6 +163,16 @@ func (s *Server) Launch(setupHandlers SetUpHandlers) error {
 
 	// Create a channel for server errors
 	serverErrors := make(chan error, 4) // Buffer size 4 for HTTP1/2, HTTP3, redirect, and metrics servers
+
+	if s.metricsEnabled {
+		s.newMetricsServer()
+
+		go func() {
+			if err := s.metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErrors <- fmt.Errorf("metrics server failed: %w", err)
+			}
+		}()
+	}
 
 	// Start the servers based on the mode
 	if s.config.ProductionMode {
@@ -180,27 +198,6 @@ func (s *Server) Launch(setupHandlers SetUpHandlers) error {
 				serverErrors <- fmt.Errorf("HTTP redirect server failed: %w", err)
 			}
 		}()
-
-		// Start metrics server if enabled
-		if s.metricsEnabled {
-			metricsMux := http.NewServeMux()
-			metricsMux.Handle("/metrics", promhttp.Handler())
-
-			s.metricsServer = &http.Server{
-				Addr:              net.JoinHostPort("", faststrconv.Uint162String(s.metricsPort)),
-				Handler:           metricsMux,
-				ReadTimeout:       s.config.ReadTimeout,
-				ReadHeaderTimeout: s.config.ReadHeaderTimeout,
-				WriteTimeout:      s.config.WriteTimeout,
-				IdleTimeout:       s.config.IdleTimeout,
-			}
-
-			go func() {
-				if err := s.metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					serverErrors <- fmt.Errorf("metrics server failed: %w", err)
-				}
-			}()
-		}
 
 		// HTTP 1.1 and HTTP/2 server
 		go func() {
@@ -356,7 +353,15 @@ func (s *Server) redirectToHTTPS() http.Handler {
 			return
 		}
 
-		http.Redirect(w, r, "https://"+domainToRedirect+r.RequestURI, http.StatusPermanentRedirect)
+		// Unlike r.RequestURI, this has no scheme and host when the request target is in absolute form.
+		// A target without a leading slash ("*" or an opaque URL) would run into the domain name.
+		requestURI := r.URL.RequestURI()
+		if !strings.HasPrefix(requestURI, "/") {
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
+
+		http.Redirect(w, r, "https://"+domainToRedirect+requestURI, http.StatusPermanentRedirect)
 	}
 
 	return http.HandlerFunc(fn)
@@ -427,6 +432,21 @@ func (s *Server) newHTTP1And2Server(router *chi.Mux) {
 		WriteTimeout:      s.config.WriteTimeout,
 		IdleTimeout:       s.config.IdleTimeout,
 		ErrorLog:          log.New(newFilteringWriter(), "", 0),
+	}
+}
+
+// newMetricsServer initializes an HTTP server that exposes Prometheus metrics at /metrics.
+func (s *Server) newMetricsServer() {
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", promhttp.Handler())
+
+	s.metricsServer = &http.Server{
+		Addr:              s.metricsAddr,
+		Handler:           metricsMux,
+		ReadTimeout:       s.config.ReadTimeout,
+		ReadHeaderTimeout: s.config.ReadHeaderTimeout,
+		WriteTimeout:      s.config.WriteTimeout,
+		IdleTimeout:       s.config.IdleTimeout,
 	}
 }
 

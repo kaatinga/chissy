@@ -1,9 +1,11 @@
 package chissy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -420,6 +422,124 @@ func TestServer_redirectToHTTPS(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServer_redirectToHTTPS_requestTarget(t *testing.T) {
+	tests := []struct {
+		name         string
+		target       string
+		wantStatus   int
+		wantLocation string
+	}{
+		{
+			name:         "origin form",
+			target:       "/a%2Fb?key=value",
+			wantStatus:   http.StatusPermanentRedirect,
+			wantLocation: "https://example.com/a%2Fb?key=value",
+		},
+		{
+			name:         "absolute form",
+			target:       "http://example.com/path?key=value",
+			wantStatus:   http.StatusPermanentRedirect,
+			wantLocation: "https://example.com/path?key=value",
+		},
+		{
+			name:         "absolute form without path",
+			target:       "http://example.com",
+			wantStatus:   http.StatusPermanentRedirect,
+			wantLocation: "https://example.com/",
+		},
+		{
+			name:       "opaque URL",
+			target:     "http:.evil.example",
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+
+	server := NewServer(context.Background(), Config{SSL: SSL{DomainList: []string{"example.com"}}})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Parse the raw request the way net/http does, to get a real RequestURI.
+			raw := "GET " + tt.target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			server.redirectToHTTPS().ServeHTTP(rec, req)
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if got := rec.Header().Get("Location"); got != tt.wantLocation {
+				t.Errorf("Location = %q, want %q", got, tt.wantLocation)
+			}
+		})
+	}
+}
+
+func TestServer_metricsServer(t *testing.T) {
+	t.Run("starts in development mode", func(t *testing.T) {
+		config := validConfig
+		config.Port = freeTCPPort(t)
+		metricsAddr := fmt.Sprintf("127.0.0.1:%d", freeTCPPort(t))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		server := NewServer(ctx, config, WithMetricsServerAddr(metricsAddr))
+		launchDone := make(chan error, 1)
+		go func() {
+			launchDone <- server.Launch(func(*chi.Mux) {})
+		}()
+
+		resp := waitForHTTPResponse(t, "http://"+metricsAddr+"/metrics")
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Errorf("failed to read metrics: %v", err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("failed to close response body: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "go_goroutines") {
+			t.Errorf("unexpected metrics response %s: %.200s", resp.Status, body)
+		}
+
+		cancel()
+		select {
+		case err := <-launchDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Launch() error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Launch() did not return after context cancellation")
+		}
+		if _, err := net.DialTimeout("tcp", metricsAddr, time.Second); err == nil {
+			t.Error("metrics server still accepts connections after shutdown")
+		}
+	})
+
+	t.Run("listen failure stops Launch", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = listener.Close() }()
+
+		config := validConfig
+		config.Port = freeTCPPort(t)
+		server := NewServer(context.Background(), config, WithMetricsServerAddr(listener.Addr().String()))
+		if err := server.Launch(func(*chi.Mux) {}); err == nil || !strings.Contains(err.Error(), "metrics server failed") {
+			t.Errorf("Launch() error = %v, want a metrics server failure", err)
+		}
+	})
+
+	t.Run("port option binds all interfaces", func(t *testing.T) {
+		server := NewServer(context.Background(), validConfig, WithMetricsServer(9090))
+		server.newMetricsServer()
+		if got, want := server.metricsServer.Addr, ":9090"; got != want {
+			t.Errorf("Addr = %q, want %q", got, want)
+		}
+	})
 }
 
 func freeTCPPort(t *testing.T) uint16 {
