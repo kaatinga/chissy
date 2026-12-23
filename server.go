@@ -87,7 +87,18 @@ func WithMetricsServerAddr(addr string) ServerOption {
 	}
 }
 
-// WithHTTP3 enables HTTP/3 support for the server.
+// WithHSTS sets the value of the Strict-Transport-Security header sent in production mode,
+// for example "max-age=86400". The default is "max-age=31536000; includeSubDomains; preload",
+// which forces HTTPS on every subdomain for a year.
+// An empty value disables the header. Browsers that have already received the header keep the
+// policy until it expires; send "max-age=0" to make them drop it.
+func WithHSTS(value string) ServerOption {
+	return func(s *Server) {
+		s.hstsHeader = value
+	}
+}
+
+// WithHTTP3 enables HTTP/3 support for the server on the UDP port with the number of Config.Port.
 // HTTP/3 provides improved performance and reliability over HTTP/2.
 func WithHTTP3() ServerOption {
 	return func(s *Server) {
@@ -108,6 +119,7 @@ func NewServer(ctx context.Context, config Config, opts ...ServerOption) *Server
 		ctx:           ctx,
 		config:        config.withDefaultTimeouts(),
 		minTLSVersion: tls.VersionTLS13,
+		hstsHeader:    defaultHSTSHeader,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -146,6 +158,7 @@ type Server struct {
 	metricsServer      *http.Server
 	config             Config
 	metricsAddr        string
+	hstsHeader         string
 	metricsEnabled     bool
 	http3Enabled       bool
 	minTLSVersion      uint16 // minTLSVersion specifies the minimum supported TLS version for secure connections in the http/1.1 and http2 server.
@@ -253,9 +266,11 @@ func (s *Server) Launch(setupHandlers SetUpHandlers) error {
 func (s *Server) newRouter(setupHandlers SetUpHandlers) *chi.Mux {
 	router := chi.NewRouter()
 	if s.config.ProductionMode {
-		router.Use(advertiseHSTS)
+		if s.hstsHeader != "" {
+			router.Use(advertiseHSTS(s.hstsHeader))
+		}
 		if s.http3Enabled {
-			router.Use(advertiseHTTP3)
+			router.Use(advertiseHTTP3(s.config.Port))
 		}
 	}
 	setupHandlers(router)
@@ -455,6 +470,7 @@ func (s *Server) newMetricsServer() {
 // for optimal HTTP/3 operation.
 func (s *Server) newHTTP3Server(router *chi.Mux) {
 	s.http3Server = &http3.Server{
+		Addr:    net.JoinHostPort("", faststrconv.Uint162String(s.config.Port)),
 		Handler: router,
 		QUICConfig: &quic.Config{
 			// Connection limits

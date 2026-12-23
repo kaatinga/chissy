@@ -3,6 +3,7 @@ package chissy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -239,6 +241,84 @@ func TestServer_newRouterProductionHeaders(t *testing.T) {
 				t.Errorf("Alt-Svc = %q, want header present = %t", got, tt.wantHTTP3Header)
 			}
 		})
+	}
+}
+
+func TestWithHSTS(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []ServerOption
+		want []string
+	}{
+		{name: "default", want: []string{"max-age=31536000; includeSubDomains; preload"}},
+		{name: "custom", opts: []ServerOption{WithHSTS("max-age=60")}, want: []string{"max-age=60"}},
+		{name: "disabled", opts: []ServerOption{WithHSTS("")}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := NewServer(context.Background(), Config{ProductionMode: true}, tt.opts...)
+			router := server.newRouter(func(r *chi.Mux) {
+				r.Get("/", func(http.ResponseWriter, *http.Request) {})
+			})
+
+			rec := serve(router, http.MethodGet, "https://example.com/")
+			if got := rec.Header().Values("Strict-Transport-Security"); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("Strict-Transport-Security = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestServer_HTTP3FollowsPort(t *testing.T) {
+	// The test server only provides a self-signed certificate and a client pool that trusts it.
+	certSource := httptest.NewTLSServer(http.NotFoundHandler())
+	defer certSource.Close()
+	clientTLS := certSource.Client().Transport.(*http.Transport).TLSClientConfig
+
+	config := validConfig
+	config.ProductionMode = true
+	config.Port = freeUDPPort(t)
+	server := NewServer(context.Background(), config, WithHTTP3())
+	router := server.newRouter(func(r *chi.Mux) {
+		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	})
+
+	altSvc := serve(router, http.MethodGet, "https://example.com/").Header().Get("Alt-Svc")
+	if want := fmt.Sprintf(`h3=":%d"; `, config.Port); !strings.HasPrefix(altSvc, want) {
+		t.Errorf("Alt-Svc = %q, want prefix %q", altSvc, want)
+	}
+
+	server.newHTTP3Server(router)
+	server.http3Server.TLSConfig = &tls.Config{Certificates: certSource.TLS.Certificates}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.http3Server.ListenAndServe()
+	}()
+
+	transport := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: clientTLS.RootCAs}}
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("https://127.0.0.1:%d/", config.Port))
+	if err != nil {
+		t.Fatalf("HTTP/3 request failed: %v", err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Errorf("failed to close response body: %v", err)
+	}
+	if resp.ProtoMajor != 3 || resp.StatusCode != http.StatusNoContent {
+		t.Errorf("got %s %s, want HTTP/3 with status 204", resp.Proto, resp.Status)
+	}
+
+	if err := transport.Close(); err != nil {
+		t.Errorf("failed to close transport: %v", err)
+	}
+	if err := server.http3Server.Close(); err != nil {
+		t.Errorf("failed to close HTTP/3 server: %v", err)
+	}
+	if err := <-serveDone; !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("ListenAndServe() error = %v, want http.ErrServerClosed", err)
 	}
 }
 
@@ -552,6 +632,21 @@ func freeTCPPort(t *testing.T) uint16 {
 	port := listener.Addr().(*net.TCPAddr).Port
 	if err := listener.Close(); err != nil {
 		t.Fatalf("failed to release allocated TCP port: %v", err)
+	}
+
+	return uint16(port)
+}
+
+func freeUDPPort(t *testing.T) uint16 {
+	t.Helper()
+
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to allocate UDP port: %v", err)
+	}
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	if err := conn.Close(); err != nil {
+		t.Fatalf("failed to release allocated UDP port: %v", err)
 	}
 
 	return uint16(port)
