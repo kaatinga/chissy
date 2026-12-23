@@ -427,8 +427,8 @@ func (s *Server) redirectDomain(requestHost string) (string, bool) {
 		domains = append(domains, domain)
 	}
 
-	if strings.HasPrefix(requestHost, "www.") {
-		apexDomain := strings.TrimPrefix(requestHost, "www.")
+	if after, ok := strings.CutPrefix(requestHost, "www."); ok {
+		apexDomain := after
 		for _, domain := range domains {
 			if domain == apexDomain {
 				return domain, true
