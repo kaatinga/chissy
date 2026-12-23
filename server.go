@@ -42,14 +42,19 @@ type SetUpHandlers func(r *chi.Mux)
 
 // Config represents the HTTP server configuration settings.
 // It supports both production and development environments with SSL configuration.
-// All fields can be configured through environment variables.
+//
+// Chissy does not read environment variables itself. The env, default and validate struct tags
+// are there for the configuration loader of the application.
 //
 // NewServer replaces zero timeouts with defaults: 1 minute for ReadTimeout and WriteTimeout,
 // 15 seconds for ReadHeaderTimeout (or ReadTimeout if that is shorter), and ReadTimeout for
 // IdleTimeout (1 minute if ReadTimeout is disabled). A negative value disables a timeout,
 // which long-lived responses such as server-sent events need for WriteTimeout.
 type Config struct {
-	LocalhostDomain   string        `env:"LOCALHOST_DOMAIN" validate:"required_if=ProductionMode false"`
+	// LocalhostDomain has no effect.
+	//
+	// Deprecated: chissy has never used this field. It is kept for compatibility only.
+	LocalhostDomain   string        `env:"LOCALHOST_DOMAIN"`
 	SSL               SSL           `validate:"required_if=ProductionMode true"`
 	ReadTimeout       time.Duration `env:"READ_TIMEOUT" default:"1m"`
 	ReadHeaderTimeout time.Duration `env:"READ_HEADER_TIMEOUT" default:"15s"`
@@ -62,7 +67,9 @@ type Config struct {
 // SSL contains the configuration for SSL/TLS certificates.
 // It supports automatic certificate management through Let's Encrypt.
 type SSL struct {
-	Email      string `env:"EMAIL" validate:"email"`
+	Email string `env:"EMAIL" validate:"email"`
+	// DomainList holds the domains to serve, without the www subdomains: chissy adds
+	// "www." + domain for every entry.
 	DomainList []string
 }
 
@@ -106,6 +113,8 @@ func WithHTTP3() ServerOption {
 	}
 }
 
+// WithTLS12 lowers the minimum TLS version of the HTTP/1.1 and HTTP/2 server from 1.3 to 1.2,
+// for clients that do not support TLS 1.3. HTTP/3 always uses TLS 1.3.
 func WithTLS12() ServerOption {
 	return func(s *Server) {
 		s.minTLSVersion = tls.VersionTLS12

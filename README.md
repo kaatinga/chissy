@@ -12,8 +12,8 @@ A modern, production-ready HTTP server implementation in Go that supports HTTP/1
 - **Security**
   - Automatic SSL/TLS certificate management using Let's Encrypt
   - Automatic HTTP to HTTPS redirection
-  - TLS 1.3 support
-  - HSTS support in production mode
+  - TLS 1.3 by default, TLS 1.2 on request
+  - Configurable HSTS header in production mode
 
 - **Performance & Reliability**
   - Configurable timeouts and server settings
@@ -28,7 +28,7 @@ A modern, production-ready HTTP server implementation in Go that supports HTTP/1
 - **Development**
   - Production and development modes
   - Built with [Chi](https://github.com/go-chi/chi) router
-  - Environment-based configuration
+  - Static file handler that hides dotfiles and directory listings
 
 ## Installation
 
@@ -83,7 +83,7 @@ config := chissy.Config{
     Port:          443,
     SSL: chissy.SSL{
         Email:      "your-email@example.com",
-        DomainList: []string{"example.com", "www.example.com"},
+        DomainList: []string{"example.com"}, // www.example.com is added automatically
     },
     ReadTimeout:       1 * time.Minute,
     ReadHeaderTimeout: 15 * time.Second,
@@ -95,30 +95,60 @@ server := chissy.NewServer(
     context.Background(), 
     config,
     chissy.WithHTTP3(),
-    chissy.WithMetricsServer(9090),
+    chissy.WithMetricsServerAddr("127.0.0.1:9090"),
 )
 ```
 
+In production mode chissy also listens on port 80 to answer Let's Encrypt challenges and redirect
+HTTP requests to HTTPS. Certificates are cached in the `certs` directory under the working directory.
+
 ## Configuration
 
-### Environment Variables
+### Config Fields
 
-| Variable | Description | Default | Required |
-|----------|-------------|---------|----------|
-| `PROD` | Enable production mode | false | No |
-| `PORT` | Server port | 8080 | No |
-| `LOCALHOST_DOMAIN` | Domain for localhost in development mode | - | Yes (if PROD=false) |
-| `EMAIL` | Email for Let's Encrypt certificate management | - | Yes (if PROD=true) |
-| `READ_TIMEOUT` | Read timeout duration | 1m | No |
-| `READ_HEADER_TIMEOUT` | Read header timeout duration | 15s | No |
-| `WRITE_TIMEOUT` | Write timeout duration | 1m | No |
+Chissy does not read environment variables: fill in `chissy.Config` yourself. The struct has `env`,
+`default` and `validate` tags, so you can pass it to a configuration loader that understands them;
+the variable names below are the ones in the `env` tags.
+
+| Field | `env` tag | Description | Default |
+|-------|-----------|-------------|---------|
+| `Port` | `PORT` | Server port, TCP and (with HTTP/3) UDP | none, set it explicitly |
+| `ProductionMode` | `PROD` | Serve HTTPS with Let's Encrypt certificates | `false` |
+| `SSL.Email` | `EMAIL` | Contact email for Let's Encrypt | - |
+| `SSL.DomainList` | - | Domains to serve in production mode, without `www.` | - |
+| `ReadTimeout` | `READ_TIMEOUT` | Time to read a whole request | 1m |
+| `ReadHeaderTimeout` | `READ_HEADER_TIMEOUT` | Time to read request headers | 15s, or `ReadTimeout` if shorter |
+| `WriteTimeout` | `WRITE_TIMEOUT` | Time to write a response | 1m |
+| `IdleTimeout` | `IDLE_TIMEOUT` | Time to keep an idle connection open | `ReadTimeout`, or 1m if that is disabled |
+| `LocalhostDomain` | `LOCALHOST_DOMAIN` | Deprecated, has no effect | - |
+
+`NewServer` applies the timeout defaults to fields left at zero. A negative value disables a timeout;
+set `WriteTimeout: -1` if you serve long downloads, server-sent events or other streams.
+The timeouts apply to HTTP/1.1 and HTTP/2; HTTP/3 uses the QUIC settings below.
 
 ### Server Options
 
-Chissy provides several server options for additional functionality:
+- `WithHTTP3()`: enables HTTP/3 on the UDP port with the same number as `Port`
+- `WithTLS12()`: accepts TLS 1.2 clients over HTTP/1.1 and HTTP/2; the default minimum is TLS 1.3
+- `WithHSTS(value string)`: sets the `Strict-Transport-Security` header sent in production mode. The
+  default is `max-age=31536000; includeSubDomains; preload`, which forces HTTPS on all subdomains for a
+  year; an empty value disables the header
+- `WithMetricsServer(port uint16)`: serves Prometheus metrics at `/metrics` on all interfaces, in both
+  production and development modes
+- `WithMetricsServerAddr(addr string)`: the same, on an address such as `127.0.0.1:9090`
 
-- `WithHTTP3()`: Enables HTTP/3 support
-- `WithMetricsServer(port uint16)`: Enables Prometheus metrics server
+## Static Files
+
+`Static` serves files from an `http.FileSystem` on GET and HEAD requests, also inside nested routers:
+
+```go
+setupHandlers := func(r *chi.Mux) {
+    chissy.Static(r, "/assets", http.Dir("public"))
+}
+```
+
+Dotfiles (except a top-level `.well-known`) and directories without an `index.html` respond with 404.
+To serve them, use `StaticWithOptions` with `WithDotfiles()` or `WithDirectoryListing()`.
 
 ## HTTP/3 Configuration
 
@@ -137,7 +167,7 @@ When HTTP/3 is enabled, the server uses optimized QUIC settings:
 ### Running Tests
 
 ```bash
-go test -v ./...
+go test -race ./...
 ```
 
 ### Building
